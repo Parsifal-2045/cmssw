@@ -180,8 +180,9 @@ l2SeedFromL1TkMuonTable = cms.EDProducer(
         nHits = Var(
             "nHits()", "int16", doc = "number of DT/CSC segments propagated to the seed"
         ),
-        eta = Var("l1TkMu().phEta()", "float", doc = "associated L1TkMu #eta"),
-        phi = Var("l1TkMu().phPhi()", "float", doc = "associated L1TkMu #phi"),
+        hasL1TkMu = Var("l1TkMu().isNonnull()", "bool", doc = "true if the seed comes from an L1TkMu, false if it comes from an L1 standalone muon"),
+        eta = Var("?l1TkMu().isNonnull()?l1TkMu().phEta():l1SAMu().phEta()", "float", doc = "#eta of the associated L1TkMu or L1 standalone muon"),
+        phi = Var("?l1TkMu().isNonnull()?l1TkMu().phPhi():l1SAMu().phPhi()", "float", doc = "#phi of the associated L1TkMu or L1 standalone muon"),
         localX = Var(
             "startingState().parameters().position().x()",
             "float",

@@ -34,3 +34,11 @@ L2MuonTrajectorySeed::L2MuonTrajectorySeed(PTrajectoryStateOnDet const& ptsos,
     : TrajectorySeed(ptsos, rh, dir) {
   theL1TkMu = l1TkMuRef;
 }
+
+L2MuonTrajectorySeed::L2MuonTrajectorySeed(PTrajectoryStateOnDet const& ptsos,
+                                           RecHitContainer const& rh,
+                                           PropagationDirection dir,
+                                           l1t::SAMuonRef l1SAMuRef)
+    : TrajectorySeed(ptsos, rh, dir) {
+  theL1SAMu = l1SAMuRef;
+}

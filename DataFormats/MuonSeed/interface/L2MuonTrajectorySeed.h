@@ -10,6 +10,7 @@
 
 #include "DataFormats/TrajectorySeed/interface/TrajectorySeed.h"
 #include "DataFormats/L1Trigger/interface/L1MuonParticleFwd.h"
+#include "DataFormats/L1TMuonPhase2/interface/SAMuon.h"
 #include "DataFormats/L1TMuonPhase2/interface/TrackerMuon.h"
 #include "DataFormats/L1Trigger/interface/Muon.h"
 #include "DataFormats/TrajectorySeed/interface/PropagationDirection.h"
@@ -33,10 +34,17 @@ namespace io_v1 {
                          PropagationDirection dir,
                          l1t::MuonRef l1Ref);
 
+    /// Constructor for Phase-2 L1 tracker muons
     L2MuonTrajectorySeed(PTrajectoryStateOnDet const& ptsos,
                          RecHitContainer const& rh,
                          PropagationDirection dir,
                          l1t::TrackerMuonRef l1TkMuRef);
+
+    /// Constructor for Phase-2 L1 standalone muons
+    L2MuonTrajectorySeed(PTrajectoryStateOnDet const& ptsos,
+                         RecHitContainer const& rh,
+                         PropagationDirection dir,
+                         l1t::SAMuonRef l1SAMuRef);
 
     /// Destructor
     ~L2MuonTrajectorySeed() override {}
@@ -46,12 +54,16 @@ namespace io_v1 {
     /// Get L1 info
     inline l1extra::L1MuonParticleRef l1Particle() const { return theL1Particle; }
     inline l1t::MuonRef l1tParticle() const { return theL1TParticle; }
+
+    /// Get Phase-2 L1 info: at most one of the two references is non-null
     inline l1t::TrackerMuonRef l1TkMu() const { return theL1TkMu; }
+    inline l1t::SAMuonRef l1SAMu() const { return theL1SAMu; }
 
   private:
     l1extra::L1MuonParticleRef theL1Particle;
     l1t::MuonRef theL1TParticle;
     l1t::TrackerMuonRef theL1TkMu;
+    l1t::SAMuonRef theL1SAMu;
   };
 }  // namespace io_v1
 using L2MuonTrajectorySeed = io_v1::L2MuonTrajectorySeed;

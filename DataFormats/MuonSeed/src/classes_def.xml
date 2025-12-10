@@ -1,5 +1,6 @@
 <lcgdict>
-      <class name="io_v1::L2MuonTrajectorySeed"  ClassVersion="3">
+      <class name="io_v1::L2MuonTrajectorySeed"  ClassVersion="4">
+       <version ClassVersion="4" checksum="4093612393"/>
        <version ClassVersion="3" checksum="2988712834"/>
       </class>
       <class name="edm::reftobase::BaseHolder<io_v1::L2MuonTrajectorySeed>" />
