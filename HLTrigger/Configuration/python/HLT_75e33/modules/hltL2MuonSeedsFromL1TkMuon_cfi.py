@@ -2,6 +2,8 @@ import FWCore.ParameterSet.Config as cms
 
 hltL2MuonSeedsFromL1TkMuon = cms.EDProducer('Phase2L2MuonSeedCreator',
     inputObjects = cms.InputTag('l1tTkMuonsGmt'),
+    useL1SAMuons = cms.bool(True),
+    inputL1SAMuons = cms.InputTag('l1tSAMuonsGmt', 'prompt'),
     cscRecSegmentLabel = cms.InputTag('hltCscSegments'),
     dtRecSegmentLabel = cms.InputTag('hltDt4DSegments'),
     minL1pT = cms.double(0.0),

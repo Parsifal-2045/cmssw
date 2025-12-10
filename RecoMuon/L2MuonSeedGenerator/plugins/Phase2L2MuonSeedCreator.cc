@@ -17,6 +17,7 @@
 #include "DataFormats/CSCRecHit/interface/CSCSegmentCollection.h"
 #include "DataFormats/DTRecHit/interface/DTRecSegment4DCollection.h"
 #include "DataFormats/GeometrySurface/interface/BoundCylinder.h"
+#include "DataFormats/L1TMuonPhase2/interface/SAMuon.h"
 #include "DataFormats/L1TMuonPhase2/interface/TrackerMuon.h"
 #include "DataFormats/Math/interface/deltaR.h"
 #include "DataFormats/MuonSeed/interface/L2MuonTrajectorySeed.h"
@@ -34,11 +35,20 @@
 #include <vdt/exp.h>
 #include <vdt/sincos.h>
 
+#include <algorithm>
 #include <vector>
+
+namespace {
+  const std::string metname = "RecoMuon|Phase2L2MuonSeedCreator";
+}  // namespace
 
 // Constructor
 Phase2L2MuonSeedCreator::Phase2L2MuonSeedCreator(const edm::ParameterSet& pset)
-    : l1TkMuCollToken_{consumes(pset.getParameter<edm::InputTag>("inputObjects"))},
+    : useL1SAMuons_{pset.getParameter<bool>("useL1SAMuons")},
+      l1TkMuCollToken_{consumes(pset.getParameter<edm::InputTag>("inputObjects"))},
+      l1SAMuCollToken_{useL1SAMuons_
+                           ? consumes<l1t::SAMuonCollection>(pset.getParameter<edm::InputTag>("inputL1SAMuons"))
+                           : edm::EDGetTokenT<l1t::SAMuonCollection>()},
       cscSegmentCollToken_{consumes(pset.getParameter<edm::InputTag>("cscRecSegmentLabel"))},
       dtSegmentCollToken_{consumes(pset.getParameter<edm::InputTag>("dtRecSegmentLabel"))},
       cscGeometryToken_{esConsumes<CSCGeometry, MuonGeometryRecord>()},
@@ -63,6 +73,8 @@ Phase2L2MuonSeedCreator::Phase2L2MuonSeedCreator(const edm::ParameterSet& pset)
 void Phase2L2MuonSeedCreator::fillDescriptions(edm::ConfigurationDescriptions& descriptions) {
   edm::ParameterSetDescription desc;
   desc.add<edm::InputTag>("inputObjects", edm::InputTag("l1tTkMuonsGmt"));
+  desc.add<bool>("useL1SAMuons", false)->setComment("seed also from the L1 standalone muons");
+  desc.add<edm::InputTag>("inputL1SAMuons", edm::InputTag("l1tSAMuonsGmt", "prompt"));
   desc.add<edm::InputTag>("cscRecSegmentLabel", edm::InputTag("hltCscSegments"));
   desc.add<edm::InputTag>("dtRecSegmentLabel", edm::InputTag("hltDt4DSegments"));
   desc.add<double>("minL1pT", 0.0);
@@ -85,21 +97,32 @@ void Phase2L2MuonSeedCreator::fillDescriptions(edm::ConfigurationDescriptions& d
 }
 
 void Phase2L2MuonSeedCreator::produce(edm::Event& iEvent, const edm::EventSetup& iSetup) {
-  const std::string metname = "RecoMuon|Phase2L2MuonSeedCreator";
-
   auto output = std::make_unique<L2MuonTrajectorySeedCollection>();
 
   auto const l1TkMuColl = iEvent.getHandle(l1TkMuCollToken_);
 
-  auto cscHandle = iEvent.getHandle(cscSegmentCollToken_);
-  auto cscSegments = *cscHandle;
-  auto dtHandle = iEvent.getHandle(dtSegmentCollToken_);
-  auto dtSegments = *dtHandle;
+  auto const& cscSegments = iEvent.get(cscSegmentCollToken_);
+  auto const& dtSegments = iEvent.get(dtSegmentCollToken_);
 
   cscGeometry_ = iSetup.getHandle(cscGeometryToken_);
   dtGeometry_ = iSetup.getHandle(dtGeometryToken_);
 
-  auto magneticFieldHandle = iSetup.getHandle(magneticFieldToken_);
+  auto const& magneticField = iSetup.getData(magneticFieldToken_);
+
+  // Info for propagation to MB2 or ME2
+  service_->update(iSetup);
+
+  // Segments matched by the L1 muons that already gave a seed
+  std::vector<bool> dtSegmentUsed(useL1SAMuons_ ? dtSegments.size() : 0, false);
+  std::vector<bool> cscSegmentUsed(useL1SAMuons_ ? cscSegments.size() : 0, false);
+  auto markSegmentsUsed = [&](const StubMatches& matches) {
+    for (auto const& [detId, matchingPair] : matches.inBarrel) {
+      dtSegmentUsed[matchingPair.first] = true;
+    }
+    for (auto const& [detId, matchingPair] : matches.inEndcap) {
+      cscSegmentUsed[matchingPair.first] = true;
+    }
+  };
 
   LogDebug(metname) << "Number of L1 Tracker Muons in the Event: " << l1TkMuColl->size();
 
@@ -107,348 +130,417 @@ void Phase2L2MuonSeedCreator::produce(edm::Event& iEvent, const edm::EventSetup&
   for (size_t l1TkMuIndex = 0; l1TkMuIndex != l1TkMuColl->size(); ++l1TkMuIndex) {
     l1t::TrackerMuonRef l1TkMuRef(l1TkMuColl, l1TkMuIndex);
 
-    // Physical info of L1TkMu
-    const float pt = l1TkMuRef->phPt();
-    if (pt < minL1pT_) {
+    if (l1TkMuRef->phPt() < minL1pT_) {
       continue;
     }
-    const float eta = l1TkMuRef->phEta();
-    const float phi = l1TkMuRef->phPhi();
-    const int charge = l1TkMuRef->phCharge();
-
-    // Calculate theta once to use it for stub-segment matching
-    // theta == 2 * atan(e^(-eta))
-    const float theta = 2 * vdt::fast_atanf(vdt::fast_expf(-eta));
-
-    // Precompute trig functions for theta
-    float sinTheta, cosTheta;
-    vdt::fast_sincosf(theta, sinTheta, cosTheta);
-
-    // Precompute trig functions for phi
-    float sinPhi, cosPhi;
-    vdt::fast_sincosf(phi, sinPhi, cosPhi);
-
-    LogDebug(metname) << "L1TKMu pT: " << pt << ", eta: " << eta << ", phi: " << phi;
-    Type muonType = overlap;
-    if (std::abs(eta) < maxEtaBarrel_) {
-      muonType = barrel;
-      LogDebug(metname) << "L1TkMu found in the barrel";
-    } else if (std::abs(eta) > maxEtaOverlap_) {
-      muonType = endcap;
-      LogDebug(metname) << "L1TkMu found in the endcap";
+    const L1MuonKinematics kin = kinematics(l1TkMuRef);
+    const StubMatches matches = matchStubs(l1TkMuRef, kin, dtSegments, cscSegments);
+    auto seed = makeSeed(l1TkMuRef, kin, matches, dtSegments, cscSegments, magneticField);
+    if (!seed) {
+      continue;
     }
+    LogDebug(metname) << "Emplacing seed in output";
+    output->push_back(std::move(*seed));
+    if (useL1SAMuons_) {
+      markSegmentsUsed(matches);
+    }
+  }  // End loop on L1TkMu
+  LogDebug(metname) << "All L1TkMu in event processed";
 
-    // Starting seed creation
-    LogDebug(metname) << "Start seed creation";
+  if (useL1SAMuons_) {
+    auto const l1SAMuColl = iEvent.getHandle(l1SAMuCollToken_);
+    LogDebug(metname) << "Number of L1 Standalone Muons in the Event: " << l1SAMuColl->size();
 
-    l1t::MuonStubRefVector stubRefs = l1TkMuRef->stubs();
+    // Loop on all L1SAMu in event
+    for (size_t l1SAMuIndex = 0; l1SAMuIndex != l1SAMuColl->size(); ++l1SAMuIndex) {
+      l1t::SAMuonRef l1SAMuRef(l1SAMuColl, l1SAMuIndex);
 
-    LogDebug(metname) << "Number of stubs per L1TkMu: " << stubRefs.size();
-    LogDebug(metname) << "Number of DT segments in event: " << dtSegments.size();
-    LogDebug(metname) << "Number of CSC segments in event: " << cscSegments.size();
+      if (l1SAMuRef->phPt() < minL1pT_) {
+        continue;
+      }
+      const L1MuonKinematics kin = kinematics(l1SAMuRef);
+      const StubMatches matches = matchStubs(l1SAMuRef, kin, dtSegments, cscSegments);
 
-    // Pairs segIndex, segQuality for matches in Barrel/Overlap/Endcap
-    std::map<DTChamberId, std::pair<int, int>> matchesInBarrel;
-    std::map<CSCDetId, std::pair<int, int>> matchesInEndcap;
+      // Skip the L1SAMu if the seed of another L1 muon already uses one of its segments
+      const bool sharesDtSegment = std::any_of(matches.inBarrel.begin(), matches.inBarrel.end(), [&](auto const& m) {
+        return dtSegmentUsed[m.second.first];
+      });
+      const bool sharesCscSegment = std::any_of(matches.inEndcap.begin(), matches.inEndcap.end(), [&](auto const& m) {
+        return cscSegmentUsed[m.second.first];
+      });
+      if (sharesDtSegment or sharesCscSegment) {
+        LogDebug(metname) << "L1SAMu shares a segment with the seed of another L1 muon, skipping seed";
+        continue;
+      }
 
-    // Matching info
-    bool atLeastOneMatch = false;
-    bool bestInDt = false;
+      auto seed = makeSeed(l1SAMuRef, kin, matches, dtSegments, cscSegments, magneticField);
+      if (seed) {
+        LogDebug(metname) << "Emplacing seed from L1SAMu in output";
+        output->push_back(std::move(*seed));
+        markSegmentsUsed(matches);
+      }
+    }  // End loop on L1SAMu
+    LogDebug(metname) << "All L1SAMu in event processed";
+  }
+  iEvent.put(std::move(output));
+}
 
-    // Variables for matches in Overlap
-    int totalBarrelQuality = 0;
-    int totalEndcapQuality = 0;
-    unsigned int nDtHits = 0;
-    unsigned int nCscHits = 0;
+// Kinematics and muon region of an L1 Tracker or Standalone Muon
+template <typename L1MuonRef>
+Phase2L2MuonSeedCreator::L1MuonKinematics Phase2L2MuonSeedCreator::kinematics(const L1MuonRef& l1Mu) const {
+  L1MuonKinematics kin;
+  kin.pt = l1Mu->phPt();
+  kin.eta = l1Mu->phEta();
+  kin.phi = l1Mu->phPhi();
+  kin.charge = l1Mu->phCharge();
 
-    // Loop on L1TkMu stubs to find best association to DT/CSC segments
-    for (const auto& stub : stubRefs) {
+  // Calculate theta once to use it for stub-segment matching
+  // theta == 2 * atan(e^(-eta))
+  kin.theta = 2 * vdt::fast_atanf(vdt::fast_expf(-kin.eta));
+
+  // Precompute trig functions for theta
+  vdt::fast_sincosf(kin.theta, kin.sinTheta, kin.cosTheta);
+
+  // Precompute trig functions for phi
+  vdt::fast_sincosf(kin.phi, kin.sinPhi, kin.cosPhi);
+
+  LogDebug(metname) << "L1 muon pT: " << kin.pt << ", eta: " << kin.eta << ", phi: " << kin.phi;
+  kin.region = overlap;
+  if (std::abs(kin.eta) < maxEtaBarrel_) {
+    kin.region = barrel;
+    LogDebug(metname) << "L1 muon found in the barrel";
+  } else if (std::abs(kin.eta) > maxEtaOverlap_) {
+    kin.region = endcap;
+    LogDebug(metname) << "L1 muon found in the endcap";
+  }
+  return kin;
+}
+
+// Match the stubs of an L1 Tracker or Standalone Muon to DT/CSC segments
+template <typename L1MuonRef>
+Phase2L2MuonSeedCreator::StubMatches Phase2L2MuonSeedCreator::matchStubs(const L1MuonRef& l1Mu,
+                                                                         const L1MuonKinematics& kin,
+                                                                         const DTRecSegment4DCollection& dtSegments,
+                                                                         const CSCSegmentCollection& cscSegments) const {
+  LogDebug(metname) << "Start seed creation";
+
+  l1t::MuonStubRefVector stubRefs = l1Mu->stubs();
+
+  LogDebug(metname) << "Number of stubs per L1 muon: " << stubRefs.size();
+  LogDebug(metname) << "Number of DT segments in event: " << dtSegments.size();
+  LogDebug(metname) << "Number of CSC segments in event: " << cscSegments.size();
+
+  // Pairs segIndex, segQuality for matches in Barrel/Overlap/Endcap
+  std::map<DTChamberId, std::pair<int, int>> matchesInBarrel;
+  std::map<CSCDetId, std::pair<int, int>> matchesInEndcap;
+
+  // Matching info
+  bool atLeastOneMatch = false;
+  bool bestInDt = false;
+
+  // Variables for matches in Overlap
+  int totalBarrelQuality = 0;
+  int totalEndcapQuality = 0;
+  unsigned int nDtHits = 0;
+  unsigned int nCscHits = 0;
+
+  // Loop on L1 muon stubs to find best association to DT/CSC segments
+  for (const auto& stub : stubRefs) {
 #ifdef EDM_ML_DEBUG
-      stub->print();
+    stub->print();
 #endif
-      // Separate barrel, endcap and overlap cases
-      switch (muonType) {
-        case barrel: {
-          if (!stub->isBarrel()) {
-            continue;  // skip all non-barrel stubs
-          }
+    // Separate barrel, endcap and overlap cases
+    switch (kin.region) {
+      case barrel: {
+        if (!stub->isBarrel()) {
+          continue;  // skip all non-barrel stubs
+        }
+        // Create detId for stub
+        DTChamberId stubId = DTChamberId(stub->etaRegion(),       // wheel
+                                         stub->depthRegion(),     // station
+                                         stub->phiRegion() + 1);  // sector, online to offline
+        LogDebug(metname) << "Stub DT detId: " << stubId << ". RawId: " << stubId.rawId();
+
+        auto& tmpMatch = matchingStubSegment(stubId, stub, dtSegments, kin.theta);
+
+        // Found a match -> update matching info
+        if (tmpMatch.first != -1) {
+          matchesInBarrel.emplace(stubId, tmpMatch);
+          atLeastOneMatch = true;
+          bestInDt = true;
+        }
+
+#ifdef EDM_ML_DEBUG
+        LogDebug(metname) << "BARREL best segments:";
+        for (const auto& [detId, matchingPair] : matchesInBarrel) {
+          LogDebug(metname) << "Station " << detId.station() << " (" << matchingPair.first << ", "
+                            << matchingPair.second << ")";
+        }
+#endif
+        break;
+      }  // End barrel
+
+      case endcap: {
+        if (!stub->isEndcap()) {
+          continue;  // skip all non-endcap stubs
+        }
+        // Create detId for stub
+        int endcap = (kin.eta > 0) ? 1 : 2;  // CSC DetId endcap (1 -> Forward, 2 -> Backwards)
+        CSCDetId stubId = CSCDetId(endcap,
+                                   stub->depthRegion(),              // station
+                                   6 - std::abs(stub->etaRegion()),  // ring, online to offline
+                                   stub->phiRegion());               // chamber
+        LogDebug(metname) << "Stub CSC detId: " << stubId << ". RawId: " << stubId.rawId();
+
+        auto& tmpMatch = matchingStubSegment(stubId, stub, cscSegments, kin.theta);
+
+        // Found a match -> update matching info
+        if (tmpMatch.first != -1) {
+          matchesInEndcap.emplace(stubId, tmpMatch);
+          atLeastOneMatch = true;
+        }
+
+#ifdef EDM_ML_DEBUG
+        LogDebug(metname) << "ENDCAP best segments:";
+        for (const auto& [detId, matchingPair] : matchesInEndcap) {
+          LogDebug(metname) << "Station " << detId.station() << " (" << matchingPair.first << ", "
+                            << matchingPair.second << ")";
+        }
+#endif
+        break;
+      }  // End endcap
+
+      case overlap: {
+        // Overlap runs on both DTs and CSCs and picks the best overall match
+        if (stub->isBarrel()) {
+          // Check DTs
+          LogDebug(metname) << "OVERLAP stub in DTs, checking " << dtSegments.size() << " DT segments";
           // Create detId for stub
           DTChamberId stubId = DTChamberId(stub->etaRegion(),       // wheel
                                            stub->depthRegion(),     // station
                                            stub->phiRegion() + 1);  // sector, online to offline
           LogDebug(metname) << "Stub DT detId: " << stubId << ". RawId: " << stubId.rawId();
 
-          auto& tmpMatch = matchingStubSegment(stubId, stub, dtSegments, theta);
+          auto& tmpMatch = matchingStubSegment(stubId, stub, dtSegments, kin.theta);
+          totalBarrelQuality += tmpMatch.second;
 
           // Found a match -> update matching info
           if (tmpMatch.first != -1) {
             matchesInBarrel.emplace(stubId, tmpMatch);
             atLeastOneMatch = true;
-            bestInDt = true;
+            auto dtSegment = dtSegments.begin() + tmpMatch.first;
+            nDtHits += (dtSegment->hasPhi() ? dtSegment->phiSegment()->recHits().size() : 0);
+            nDtHits += (dtSegment->hasZed() ? dtSegment->zSegment()->recHits().size() : 0);
           }
 
 #ifdef EDM_ML_DEBUG
-          LogDebug(metname) << "BARREL best segments:";
-          for (const auto& [detId, matchingPair] : matchesInBarrel) {
+          LogDebug(metname) << "OVERLAP best segments in DTs:";
+          for (auto& [detId, matchingPair] : matchesInBarrel) {
             LogDebug(metname) << "Station " << detId.station() << " (" << matchingPair.first << ", "
                               << matchingPair.second << ")";
           }
 #endif
-          break;
-        }  // End barrel
-
-        case endcap: {
-          if (!stub->isEndcap()) {
-            continue;  // skip all non-endcap stubs
-          }
-          // Create detId for stub
-          int endcap = (eta > 0) ? 1 : 2;  // CSC DetId endcap (1 -> Forward, 2 -> Backwards)
+        } else if (stub->isEndcap()) {
+          // Check CSCs
+          LogDebug(metname) << "OVERLAP stub in CSCs, checking " << cscSegments.size() << " CSC segments";
+          int endcap = (kin.eta > 0) ? 1 : 2;  // CSC DetId endcap (1 -> Forward, 2 -> Backwards)
           CSCDetId stubId = CSCDetId(endcap,
                                      stub->depthRegion(),              // station
                                      6 - std::abs(stub->etaRegion()),  // ring, online to offline
                                      stub->phiRegion());               // chamber
           LogDebug(metname) << "Stub CSC detId: " << stubId << ". RawId: " << stubId.rawId();
 
-          auto& tmpMatch = matchingStubSegment(stubId, stub, cscSegments, theta);
+          auto& tmpMatch = matchingStubSegment(stubId, stub, cscSegments, kin.theta);
+          totalEndcapQuality += tmpMatch.second;
 
           // Found a match -> update matching info
           if (tmpMatch.first != -1) {
             matchesInEndcap.emplace(stubId, tmpMatch);
             atLeastOneMatch = true;
+            auto cscSegment = cscSegments.begin() + tmpMatch.first;
+            nCscHits += cscSegment->nRecHits();
           }
 
 #ifdef EDM_ML_DEBUG
-          LogDebug(metname) << "ENDCAP best segments:";
-          for (const auto& [detId, matchingPair] : matchesInEndcap) {
+          LogDebug(metname) << "OVERLAP best segments in CSCs:";
+          for (auto& [detId, matchingPair] : matchesInEndcap) {
             LogDebug(metname) << "Station " << detId.station() << " (" << matchingPair.first << ", "
                               << matchingPair.second << ")";
           }
 #endif
-          break;
-        }  // End endcap
+        }
 
-        case overlap: {
-          // Overlap runs on both DTs and CSCs and picks the best overall match
-          if (stub->isBarrel()) {
-            // Check DTs
-            LogDebug(metname) << "OVERLAP stub in DTs, checking " << dtSegments.size() << " DT segments";
-            // Create detId for stub
-            DTChamberId stubId = DTChamberId(stub->etaRegion(),       // wheel
-                                             stub->depthRegion(),     // station
-                                             stub->phiRegion() + 1);  // sector, online to offline
-            LogDebug(metname) << "Stub DT detId: " << stubId << ". RawId: " << stubId.rawId();
+        LogDebug(metname) << "OVERLAP comparing total qualities. DT: " << totalBarrelQuality
+                          << ", CSC: " << totalEndcapQuality;
 
-            auto& tmpMatch = matchingStubSegment(stubId, stub, dtSegments, theta);
-            totalBarrelQuality += tmpMatch.second;
+        // Pick segments in DTs / CSCs based on quality
+        bestInDt = (totalBarrelQuality > totalEndcapQuality) ? true : false;
 
-            // Found a match -> update matching info
-            if (tmpMatch.first != -1) {
-              matchesInBarrel.emplace(stubId, tmpMatch);
-              atLeastOneMatch = true;
-              auto dtSegment = dtSegments.begin() + tmpMatch.first;
-              nDtHits += (dtSegment->hasPhi() ? dtSegment->phiSegment()->recHits().size() : 0);
-              nDtHits += (dtSegment->hasZed() ? dtSegment->zSegment()->recHits().size() : 0);
-            }
-
+        // Same qualities, pick higher number of hits
+        if (totalBarrelQuality == totalEndcapQuality and totalBarrelQuality > -1) {
+          LogDebug(metname) << "Same quality " << totalBarrelQuality << ". Checking total number of hits";
+          LogDebug(metname) << "DT hits: " << nDtHits << ", CSC hits: " << nCscHits;
+          LogDebug(metname) << (nDtHits > nCscHits ? "More hits in DT segment" : "More hits in CSC segment");
+          bestInDt = (nDtHits >= nCscHits) ? true : false;
+        }
 #ifdef EDM_ML_DEBUG
-            LogDebug(metname) << "OVERLAP best segments in DTs:";
-            for (auto& [detId, matchingPair] : matchesInBarrel) {
-              LogDebug(metname) << "Station " << detId.station() << " (" << matchingPair.first << ", "
-                                << matchingPair.second << ")";
-            }
+        LogDebug(metname) << "OVERLAP best segments:";
+        if (bestInDt) {
+          LogDebug(metname) << "OVERLAP best match in DTs:";
+          for (auto& [detId, matchingPair] : matchesInBarrel) {
+            LogDebug(metname) << "Station " << detId.station() << " (" << matchingPair.first << ", "
+                              << matchingPair.second << ")";
+          }
+        } else if (!bestInDt) {
+          LogDebug(metname) << "OVERLAP best match in CSCs:";
+          for (auto& [detId, matchingPair] : matchesInEndcap) {
+            LogDebug(metname) << "Station " << detId.station() << " (" << matchingPair.first << ", "
+                              << matchingPair.second << ")";
+          }
+        }
 #endif
-          } else if (stub->isEndcap()) {
-            // Check CSCs
-            LogDebug(metname) << "OVERLAP stub in CSCs, checking " << cscSegments.size() << " CSC segments";
-            int endcap = (eta > 0) ? 1 : 2;  // CSC DetId endcap (1 -> Forward, 2 -> Backwards)
-            CSCDetId stubId = CSCDetId(endcap,
-                                       stub->depthRegion(),              // station
-                                       6 - std::abs(stub->etaRegion()),  // ring, online to offline
-                                       stub->phiRegion());               // chamber
-            LogDebug(metname) << "Stub CSC detId: " << stubId << ". RawId: " << stubId.rawId();
+        break;
+      }  // End overlap
 
-            auto& tmpMatch = matchingStubSegment(stubId, stub, cscSegments, theta);
-            totalEndcapQuality += tmpMatch.second;
+      default:
+        edm::LogError(metname) << "L1 muon must be either barrel, endcap or overlap";
+        break;
+    }
+  }  // End loop on stubs
 
-            // Found a match -> update matching info
-            if (tmpMatch.first != -1) {
-              matchesInEndcap.emplace(stubId, tmpMatch);
-              atLeastOneMatch = true;
-              auto cscSegment = cscSegments.begin() + tmpMatch.first;
-              nCscHits += cscSegment->nRecHits();
-            }
+  return StubMatches{std::move(matchesInBarrel), std::move(matchesInEndcap), atLeastOneMatch, bestInDt};
+}
 
-#ifdef EDM_ML_DEBUG
-            LogDebug(metname) << "OVERLAP best segments in CSCs:";
-            for (auto& [detId, matchingPair] : matchesInEndcap) {
-              LogDebug(metname) << "Station " << detId.station() << " (" << matchingPair.first << ", "
-                                << matchingPair.second << ")";
-            }
-#endif
-          }
+// Build the seed from the matched segments, if the propagation to MB2/ME2 succeeds
+template <typename L1MuonRef>
+std::optional<L2MuonTrajectorySeed> Phase2L2MuonSeedCreator::makeSeed(const L1MuonRef& l1Mu,
+                                                                      const L1MuonKinematics& kin,
+                                                                      const StubMatches& matches,
+                                                                      const DTRecSegment4DCollection& dtSegments,
+                                                                      const CSCSegmentCollection& cscSegments,
+                                                                      const MagneticField& magneticField) const {
+  const auto& matchesInBarrel = matches.inBarrel;
+  const auto& matchesInEndcap = matches.inEndcap;
+  const bool bestInDt = matches.bestInDt;
 
-          LogDebug(metname) << "OVERLAP comparing total qualities. DT: " << totalBarrelQuality
-                            << ", CSC: " << totalEndcapQuality;
+  if (!matches.atLeastOneMatch) {
+    LogDebug(metname) << "No matching stub found, skipping seed";
+    return std::nullopt;
+  }
 
-          // Pick segments in DTs / CSCs based on quality
-          bestInDt = (totalBarrelQuality > totalEndcapQuality) ? true : false;
+  // Info for propagation to MB2 or ME2
+  const DetLayer* detLayer = nullptr;
+  float radius = 0.;
 
-          // Same qualities, pick higher number of hits
-          if (totalBarrelQuality == totalEndcapQuality and totalBarrelQuality > -1) {
-            LogDebug(metname) << "Same quality " << totalBarrelQuality << ". Checking total number of hits";
-            LogDebug(metname) << "DT hits: " << nDtHits << ", CSC hits: " << nCscHits;
-            LogDebug(metname) << (nDtHits > nCscHits ? "More hits in DT segment" : "More hits in CSC segment");
-            bestInDt = (nDtHits >= nCscHits) ? true : false;
-          }
-#ifdef EDM_ML_DEBUG
-          LogDebug(metname) << "OVERLAP best segments:";
-          if (bestInDt) {
-            LogDebug(metname) << "OVERLAP best match in DTs:";
-            for (auto& [detId, matchingPair] : matchesInBarrel) {
-              LogDebug(metname) << "Station " << detId.station() << " (" << matchingPair.first << ", "
-                                << matchingPair.second << ")";
-            }
-          } else if (!bestInDt) {
-            LogDebug(metname) << "OVERLAP best match in CSCs:";
-            for (auto& [detId, matchingPair] : matchesInEndcap) {
-              LogDebug(metname) << "Station " << detId.station() << " (" << matchingPair.first << ", "
-                                << matchingPair.second << ")";
-            }
-          }
-#endif
-          break;
-        }  // End overlap
+  DetId propagateToId;
 
-        default:
-          edm::LogError("L1TkMu must be either barrel, endcap or overlap");
-          break;
-      }
-    }  // End loop on stubs
+  edm::OwnVector<TrackingRecHit> container;
+  if (bestInDt) {
+    // Found at least one matching segment in DT -> propagate to Muon Barrel 2 (MB2) for track finding
+    LogDebug(metname) << "Found matching segment(s) in DTs, propagating L1 muon info to MB2 to seed";
+    // MB2 detId
+    propagateToId = DTChamberId(0, 2, 0);
+    detLayer = service_->detLayerGeometry()->idToLayer(propagateToId);
+    const BoundSurface* sur = &(detLayer->surface());
+    const BoundCylinder* bc = dynamic_cast<const BoundCylinder*>(sur);
+    radius = std::abs(bc->radius() / kin.sinTheta);
 
-    // Emplace seeds in output
-    if (!atLeastOneMatch) {
-      LogDebug(metname) << "No matching stub found, skipping seed";
-      continue;  // skip unmatched L1TkMu
-    } else {
-      // Info for propagation to MB2 or ME2
-      service_->update(iSetup);
-      const DetLayer* detLayer = nullptr;
-      float radius = 0.;
-
-      DetId propagateToId;
-
-      edm::OwnVector<TrackingRecHit> container;
-      if (bestInDt) {
-        // Found at least one matching segment in DT -> propagate to Muon Barrel 2 (MB2) for track finding
-        LogDebug(metname) << "Found matching segment(s) in DTs, propagating L1TkMu info to MB2 to seed";
-        // MB2 detId
-        propagateToId = DTChamberId(0, 2, 0);
-        detLayer = service_->detLayerGeometry()->idToLayer(propagateToId);
-        const BoundSurface* sur = &(detLayer->surface());
-        const BoundCylinder* bc = dynamic_cast<const BoundCylinder*>(sur);
-        radius = std::abs(bc->radius() / sinTheta);
-
-        // Propagate matched segments to the seed and try to extrapolate in unmatched chambers
-        std::vector<int> matchedStations;
-        matchedStations.reserve(4);
-        for (auto& [detId, matchingPair] : matchesInBarrel) {
-          // Add matched segments to the seed
-          LogDebug(metname) << "Adding matched DT segment in station " << detId.station() << " to the seed";
-          container.push_back(dtSegments[matchingPair.first]);
-          matchedStations.push_back(detId.station());
-        }
-        // Loop over all barrel muon stations (1-4)
-        for (int station = DTChamberId::minStationId; station <= DTChamberId::maxStationId; ++station) {
-          if (std::find(matchedStations.begin(), matchedStations.end(), station) == matchedStations.end()) {
-            // Try to extrapolate from stations with a match to the ones without
-            LogDebug(metname) << "No matching DT segment found in station " << station;
-            auto extrapolatedMatch = extrapolateToNearbyStation(station, matchesInBarrel, dtSegments);
-            if (extrapolatedMatch.first != -1) {
-              LogDebug(metname) << "Adding extrapolated DT segment " << extrapolatedMatch.first << " with quality "
-                                << extrapolatedMatch.second << " found in station " << station << " to the seed";
-              container.push_back(dtSegments[extrapolatedMatch.first]);
-            }
-          }
-        }
-      } else if (!bestInDt) {
-        // Found a matching segment in CSC -> propagate to Muon Endcap 2 (ME2) for track finding
-        LogDebug(metname) << "Found matching segment(s) in CSCs, propagating L1TkMu info to ME2 to seed";
-        // ME2 detId
-        propagateToId = eta > 0 ? CSCDetId(1, 2, 0, 0, 0) : CSCDetId(2, 2, 0, 0, 0);
-        detLayer = service_->detLayerGeometry()->idToLayer(propagateToId);
-        radius = std::abs(detLayer->position().z() / cosTheta);
-
-        // Fill seed with matched segment(s)
-        for (auto& [detId, matchingPair] : matchesInEndcap) {
-          LogDebug(metname) << "Adding matched CSC segment in station " << detId.station() << " to the seed";
-          container.push_back(cscSegments[matchingPair.first]);
+    // Propagate matched segments to the seed and try to extrapolate in unmatched chambers
+    std::vector<int> matchedStations;
+    matchedStations.reserve(4);
+    for (auto& [detId, matchingPair] : matchesInBarrel) {
+      // Add matched segments to the seed
+      LogDebug(metname) << "Adding matched DT segment in station " << detId.station() << " to the seed";
+      container.push_back(*(dtSegments.begin() + matchingPair.first));
+      matchedStations.push_back(detId.station());
+    }
+    // Loop over all barrel muon stations (1-4)
+    for (int station = DTChamberId::minStationId; station <= DTChamberId::maxStationId; ++station) {
+      if (std::find(matchedStations.begin(), matchedStations.end(), station) == matchedStations.end()) {
+        // Try to extrapolate from stations with a match to the ones without
+        LogDebug(metname) << "No matching DT segment found in station " << station;
+        auto extrapolatedMatch = extrapolateToNearbyStation(station, matchesInBarrel, dtSegments);
+        if (extrapolatedMatch.first != -1) {
+          LogDebug(metname) << "Adding extrapolated DT segment " << extrapolatedMatch.first << " with quality "
+                            << extrapolatedMatch.second << " found in station " << station << " to the seed";
+          container.push_back(*(dtSegments.begin() + extrapolatedMatch.first));
         }
       }
-      // Get Global point and direction
-      GlobalPoint pos(radius * cosPhi * sinTheta, radius * sinPhi * sinTheta, radius * cosTheta);
-      GlobalVector mom(pt * cosPhi, pt * sinPhi, pt * cosTheta / sinTheta);
+    }
+  } else if (!bestInDt) {
+    // Found a matching segment in CSC -> propagate to Muon Endcap 2 (ME2) for track finding
+    LogDebug(metname) << "Found matching segment(s) in CSCs, propagating L1 muon info to ME2 to seed";
+    // ME2 detId
+    propagateToId = kin.eta > 0 ? CSCDetId(1, 2, 0, 0, 0) : CSCDetId(2, 2, 0, 0, 0);
+    detLayer = service_->detLayerGeometry()->idToLayer(propagateToId);
+    radius = std::abs(detLayer->position().z() / kin.cosTheta);
 
-      GlobalTrajectoryParameters param(pos, mom, charge, &*magneticFieldHandle);
+    // Fill seed with matched segment(s)
+    for (auto& [detId, matchingPair] : matchesInEndcap) {
+      LogDebug(metname) << "Adding matched CSC segment in station " << detId.station() << " to the seed";
+      container.push_back(*(cscSegments.begin() + matchingPair.first));
+    }
+  }
+  // Get Global point and direction
+  GlobalPoint pos(radius * kin.cosPhi * kin.sinTheta, radius * kin.sinPhi * kin.sinTheta, radius * kin.cosTheta);
+  GlobalVector mom(kin.pt * kin.cosPhi, kin.pt * kin.sinPhi, kin.pt * kin.cosTheta / kin.sinTheta);
 
-      AlgebraicSymMatrix55 mat;
+  GlobalTrajectoryParameters param(pos, mom, kin.charge, &magneticField);
 
-      mat[0][0] = bestInDt ? (0.25 / pt) * (0.25 / pt) : (0.4 / pt) * (0.4 / pt);  // sigma^2(charge/abs_momentum)
-      mat[1][1] = 0.05 * 0.05;                                                     // sigma^2(lambda)
-      mat[2][2] = 0.2 * 0.2;                                                       // sigma^2(phi)
-      mat[3][3] = 20. * 20.;                                                       // sigma^2(x_transverse)
-      mat[4][4] = 20. * 20.;                                                       // sigma^2(y_transverse)
+  AlgebraicSymMatrix55 mat;
 
-      CurvilinearTrajectoryError error(mat);
+  mat[0][0] =
+      bestInDt ? (0.25 / kin.pt) * (0.25 / kin.pt) : (0.4 / kin.pt) * (0.4 / kin.pt);  // sigma^2(charge/abs_momentum)
+  mat[1][1] = 0.05 * 0.05;                                                             // sigma^2(lambda)
+  mat[2][2] = 0.2 * 0.2;                                                               // sigma^2(phi)
+  mat[3][3] = 20. * 20.;                                                               // sigma^2(x_transverse)
+  mat[4][4] = 20. * 20.;                                                               // sigma^2(y_transverse)
 
-      const FreeTrajectoryState state(param, error);
+  CurvilinearTrajectoryError error(mat);
 
-      // Create the TrajectoryStateOnSurface
-      TrajectoryStateOnSurface tsos = service_->propagator(propagatorName_)->propagate(state, detLayer->surface());
-      // Find valid detectors with states
-      auto detsWithStates = detLayer->compatibleDets(tsos, *service_->propagator(propagatorName_), *estimator_);
-      // Check that at least one valid detector was found
-      if (!detsWithStates.empty()) {
-        // Update the detId with the one from the first valid detector with measurments found
-        propagateToId = detsWithStates.front().first->geographicalId();
-        // Create the Trajectory State on that detector's surface
-        tsos = detsWithStates.front().second;
-      } else if (detsWithStates.empty() and bestInDt) {
-        // Propagation to MB2 failed, fallback to ME2 (might be an overlap edge case)
-        LogDebug(metname) << "Warning: detsWithStates collection is empty for a barrel collection. Falling back to ME2";
-        // Get ME2 DetLayer
-        DetId fallback_id = eta > 0 ? CSCDetId(1, 2, 0, 0, 0) : CSCDetId(2, 2, 0, 0, 0);
-        const DetLayer* ME2DetLayer = service_->detLayerGeometry()->idToLayer(fallback_id);
-        // Trajectory state on ME2 DetLayer
-        tsos = service_->propagator(propagatorName_)->propagate(state, ME2DetLayer->surface());
-        // Find the detectors with states on ME2
-        detsWithStates = ME2DetLayer->compatibleDets(tsos, *service_->propagator(propagatorName_), *estimator_);
-      }
-      // Use the valid detector found to produce the persistentState for the seed
-      if (!detsWithStates.empty()) {
-        LogDebug(metname) << "Found a compatible detWithStates";
-        TrajectoryStateOnSurface newTSOS = detsWithStates.front().second;
-        const GeomDet* newTSOSDet = detsWithStates.front().first;
-        LogDebug(metname) << "Most compatible detector: " << newTSOSDet->geographicalId().rawId();
-        if (newTSOS.isValid()) {
-          LogDebug(metname) << "pos: (r=" << newTSOS.globalPosition().mag()
-                            << ", phi=" << newTSOS.globalPosition().phi() << ", eta=" << newTSOS.globalPosition().eta()
-                            << ")";
-          LogDebug(metname) << "mom: (q*pt=" << newTSOS.charge() * newTSOS.globalMomentum().perp()
-                            << ", phi=" << newTSOS.globalMomentum().phi() << ", eta=" << newTSOS.globalMomentum().eta()
-                            << ")";
-          // Transform the TrajectoryStateOnSurface in a Persistent TrajectoryStateOnDet
-          const PTrajectoryStateOnDet& seedTSOS =
-              trajectoryStateTransform::persistentState(newTSOS, newTSOSDet->geographicalId().rawId());
+  const FreeTrajectoryState state(param, error);
 
-          // Emplace seed in output
-          LogDebug(metname) << "Emplacing seed in output";
-          output->emplace_back(L2MuonTrajectorySeed(seedTSOS, container, alongMomentum, l1TkMuRef));
-        }
-      }
-    }  // End seed emplacing (one seed per L1TkMu)
-  }  // End loop on L1TkMu
-  LogDebug(metname) << "All L1TkMu in event processed";
-  iEvent.put(std::move(output));
+  // Create the TrajectoryStateOnSurface
+  TrajectoryStateOnSurface tsos = service_->propagator(propagatorName_)->propagate(state, detLayer->surface());
+  // Find valid detectors with states
+  auto detsWithStates = detLayer->compatibleDets(tsos, *service_->propagator(propagatorName_), *estimator_);
+  // Check that at least one valid detector was found
+  if (!detsWithStates.empty()) {
+    // Update the detId with the one from the first valid detector with measurments found
+    propagateToId = detsWithStates.front().first->geographicalId();
+    // Create the Trajectory State on that detector's surface
+    tsos = detsWithStates.front().second;
+  } else if (detsWithStates.empty() and bestInDt) {
+    // Propagation to MB2 failed, fallback to ME2 (might be an overlap edge case)
+    LogDebug(metname) << "Warning: detsWithStates collection is empty for a barrel collection. Falling back to ME2";
+    // Get ME2 DetLayer
+    DetId fallback_id = kin.eta > 0 ? CSCDetId(1, 2, 0, 0, 0) : CSCDetId(2, 2, 0, 0, 0);
+    const DetLayer* ME2DetLayer = service_->detLayerGeometry()->idToLayer(fallback_id);
+    // Trajectory state on ME2 DetLayer
+    tsos = service_->propagator(propagatorName_)->propagate(state, ME2DetLayer->surface());
+    // Find the detectors with states on ME2
+    detsWithStates = ME2DetLayer->compatibleDets(tsos, *service_->propagator(propagatorName_), *estimator_);
+  }
+  // Use the valid detector found to produce the persistentState for the seed
+  if (!detsWithStates.empty()) {
+    LogDebug(metname) << "Found a compatible detWithStates";
+    TrajectoryStateOnSurface newTSOS = detsWithStates.front().second;
+    const GeomDet* newTSOSDet = detsWithStates.front().first;
+    LogDebug(metname) << "Most compatible detector: " << newTSOSDet->geographicalId().rawId();
+    if (newTSOS.isValid()) {
+      LogDebug(metname) << "pos: (r=" << newTSOS.globalPosition().mag() << ", phi=" << newTSOS.globalPosition().phi()
+                        << ", eta=" << newTSOS.globalPosition().eta() << ")";
+      LogDebug(metname) << "mom: (q*pt=" << newTSOS.charge() * newTSOS.globalMomentum().perp()
+                        << ", phi=" << newTSOS.globalMomentum().phi() << ", eta=" << newTSOS.globalMomentum().eta()
+                        << ")";
+      // Transform the TrajectoryStateOnSurface in a Persistent TrajectoryStateOnDet
+      const PTrajectoryStateOnDet& seedTSOS =
+          trajectoryStateTransform::persistentState(newTSOS, newTSOSDet->geographicalId().rawId());
+
+      return L2MuonTrajectorySeed(seedTSOS, container, alongMomentum, l1Mu);
+    }
+  }
+  return std::nullopt;
 }
 
 // In DT station 4 the top and bottom sectors are made of two chambers
@@ -474,8 +566,6 @@ const std::pair<int, int> Phase2L2MuonSeedCreator::matchingStubSegment(const DTC
                                                                        const l1t::MuonStubRef stub,
                                                                        const DTRecSegment4DCollection& segments,
                                                                        const float l1TkMuTheta) const {
-  const std::string metname = "RecoMuon|Phase2L2MuonSeedCreator";
-
   int bestSegIndex = -1;
   int quality = -1;
   unsigned int nHitsPhiBest = 0;
@@ -582,8 +672,6 @@ const std::pair<int, int> Phase2L2MuonSeedCreator::matchingStubSegment(const CSC
                                                                        const l1t::MuonStubRef stub,
                                                                        const CSCSegmentCollection& segments,
                                                                        const float l1TkMuTheta) const {
-  const std::string metname = "RecoMuon|Phase2L2MuonSeedCreator";
-
   int bestSegIndex = -1;
   int quality = -1;
   unsigned int nHitsBest = 0;
@@ -664,8 +752,6 @@ const std::pair<int, int> Phase2L2MuonSeedCreator::extrapolateToNearbyStation(
     const int endingStation,
     const std::map<DTChamberId, std::pair<int, int>>& matchesInBarrel,
     const DTRecSegment4DCollection& segments) const {
-  const std::string metname = "RecoMuon|Phase2L2MuonSeedCreator";
-
   std::pair<int, int> extrapolatedMatch = std::make_pair(-1, -1);
   bool foundExtrapolatedMatch = false;
   switch (endingStation) {
@@ -771,8 +857,6 @@ const std::pair<int, int> Phase2L2MuonSeedCreator::extrapolateToNearbyStation(
 const std::pair<int, int> Phase2L2MuonSeedCreator::extrapolateMatch(const int bestStartingSegIndex,
                                                                     const int endingStation,
                                                                     const DTRecSegment4DCollection& segments) const {
-  const std::string metname = "RecoMuon|Phase2L2MuonSeedCreator";
-
   const auto& segmentInStartingStation = segments.begin() + bestStartingSegIndex;
   auto matchId = segmentInStartingStation->chamberId();
   GlobalPoint matchPos = dtGeometry_->idToDet(matchId)->toGlobal(segmentInStartingStation->localPosition());

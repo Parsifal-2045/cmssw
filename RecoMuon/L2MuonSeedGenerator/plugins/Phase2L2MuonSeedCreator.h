@@ -4,8 +4,9 @@
 /** \class Phase2L2MuonSeedCreator
  * 
  *  Standalone Muon seeds for Phase-2
- *  This class takes in input the full L1 Tracker Muon collection
- *  and the collections of (DT/CSC) segments in the muon chambers.
+ *  This class takes in input the full L1 Tracker Muon collection,
+ *  optionally the L1 Standalone Muon collection, and the collections
+ *  of (DT/CSC) segments in the muon chambers.
  *  For each L1 Tracker Muon, the stubs used to produce it are 
  *  matched with segments in the muon chambers looking, in order,
  *  at deltaPhi, number of hits, and deltaTheta. All matched segments
@@ -15,6 +16,12 @@
  *  attempted from nearby stations with a match (e.g no stub found in 
  *  station 2, attempt to match segments extrapolating from station
  *  1, 3, and 4 in this order).
+ *
+ *  L1 Standalone Muons are seeded in the same way, after the L1 Tracker
+ *  Muons. An L1 Standalone Muon gives no seed if one of its matched
+ *  segments is already matched by an L1 Tracker or Standalone Muon that
+ *  gave a seed, so that each muon gives at most one seed. This keeps the
+ *  seeding efficient when an L1 Tracker Muon is missing.
  * 
  *  The logic allows a single-step extension to seed displaced muons
  *  (currently not implemented)
@@ -23,6 +30,7 @@
  */
 
 #include "DataFormats/MuonSeed/interface/L2MuonTrajectorySeed.h"
+#include "DataFormats/L1TMuonPhase2/interface/SAMuon.h"
 #include "DataFormats/L1TMuonPhase2/interface/TrackerMuon.h"
 
 #include "FWCore/Framework/interface/stream/EDProducer.h"
@@ -61,7 +69,9 @@
 #include "TrackingTools/TrajectoryState/interface/TrajectoryStateOnSurface.h"
 
 #include <map>
+#include <optional>
 #include <utility>
+#include <vector>
 
 class RecHit;
 class Plane;
@@ -69,7 +79,7 @@ class GeomDet;
 class MagneticField;
 class MuonTransientTrackingRecHit;
 
-enum Type { barrel, overlap, endcap };
+enum MuonRegion { barrel, overlap, endcap };
 
 class Phase2L2MuonSeedCreator : public edm::stream::EDProducer<> {
 public:
@@ -86,8 +96,34 @@ public:
   void produce(edm::Event&, const edm::EventSetup&) override;
 
 private:
+  // Kinematics of the L1 muon used to build the seed
+  struct L1MuonKinematics {
+    float pt;
+    float eta;
+    float phi;
+    int charge;
+    float theta;
+    float sinTheta;
+    float cosTheta;
+    float sinPhi;
+    float cosPhi;
+    MuonRegion region;
+  };
+
+  // Segments matched to the stubs of one L1 muon: (segment index, quality) for each chamber
+  struct StubMatches {
+    std::map<DTChamberId, std::pair<int, int>> inBarrel;
+    std::map<CSCDetId, std::pair<int, int>> inEndcap;
+    bool atLeastOneMatch = false;
+    bool bestInDt = false;
+  };
+
+  // Use the L1 Standalone Muons in addition to the L1 Tracker Muons
+  const bool useL1SAMuons_;
+
   // Tokens
   const edm::EDGetTokenT<l1t::TrackerMuonCollection> l1TkMuCollToken_;
+  const edm::EDGetTokenT<l1t::SAMuonCollection> l1SAMuCollToken_;
   const edm::EDGetTokenT<CSCSegmentCollection> cscSegmentCollToken_;
   const edm::EDGetTokenT<DTRecSegment4DCollection> dtSegmentCollToken_;
 
@@ -95,7 +131,7 @@ private:
   const edm::ESGetToken<DTGeometry, MuonGeometryRecord> dtGeometryToken_;
   const edm::ESGetToken<MagneticField, IdealMagneticFieldRecord> magneticFieldToken_;
 
-  // Minimum pT of the L1 tracker muon
+  // Minimum pT of the L1 muon
   const double minL1pT_;
 
   // Parameters to match L1 stubs to DT/CSC segments
@@ -117,6 +153,26 @@ private:
   std::unique_ptr<MeasurementEstimator> estimator_;
 
   const std::string propagatorName_;
+
+  // Kinematics and muon region of an L1 Tracker or Standalone Muon
+  template <typename L1MuonRef>
+  L1MuonKinematics kinematics(const L1MuonRef& l1Mu) const;
+
+  // Match the stubs of an L1 Tracker or Standalone Muon to DT/CSC segments
+  template <typename L1MuonRef>
+  StubMatches matchStubs(const L1MuonRef& l1Mu,
+                         const L1MuonKinematics& kin,
+                         const DTRecSegment4DCollection& dtSegments,
+                         const CSCSegmentCollection& cscSegments) const;
+
+  // Build the seed from the matched segments, if the propagation to MB2/ME2 succeeds
+  template <typename L1MuonRef>
+  std::optional<L2MuonTrajectorySeed> makeSeed(const L1MuonRef& l1Mu,
+                                               const L1MuonKinematics& kin,
+                                               const StubMatches& matches,
+                                               const DTRecSegment4DCollection& dtSegments,
+                                               const CSCSegmentCollection& cscSegments,
+                                               const MagneticField& magneticField) const;
 
   // In DT station 4 the top and bottom sectors are made of two chambers
   // due to material requirements. Online is not split:
