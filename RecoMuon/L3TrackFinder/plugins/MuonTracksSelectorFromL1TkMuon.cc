@@ -85,24 +85,12 @@ void MuonTracksSelectorFromL1TkMuon::produce(edm::Event& iEvent, const edm::Even
   // Loop over L1TkMuons
   for (size_t l1TkMuIndex = 0; l1TkMuIndex != l1TkMuCollectionH->size(); ++l1TkMuIndex) {
     l1t::TrackerMuonRef l1TkMuRef(l1TkMuCollectionH, l1TkMuIndex);
-    float l1TkMuEta, l1TkMuPhi, l1TkMuPt, l1TkMuZ0;
-    auto trkPtr = l1TkMuRef->trkPtr();
-
-    if (!trkPtr.isNull()) {
-      // Prefer tracker-based coordinates
-      l1TkMuEta = trkPtr->momentum().eta();
-      l1TkMuPhi = trkPtr->momentum().phi();
-      l1TkMuPt = trkPtr->momentum().perp();
-      l1TkMuZ0 = trkPtr->z0();
-    } else {
-      // No L1 track pointer: use the kinematics stored in the L1 tracker muon
-      edm::LogWarning(metname) << "L1TkMuon with index " << l1TkMuIndex
-                               << " has no tracker pointer, using the L1TkMuon kinematics";
-      l1TkMuEta = l1TkMuRef->phEta();
-      l1TkMuPhi = l1TkMuRef->phPhi();
-      l1TkMuPt = l1TkMuRef->phPt();
-      l1TkMuZ0 = l1TkMuRef->phZ0();
-    }
+    // Kinematics stored in the L1 tracker muon (the values of its L1 track at the vertex). They are always
+    // available, also when the L1 track collection is not in the event.
+    const float l1TkMuEta = l1TkMuRef->phEta();
+    const float l1TkMuPhi = l1TkMuRef->phPhi();
+    const float l1TkMuPt = l1TkMuRef->phPt();
+    const float l1TkMuZ0 = l1TkMuRef->phZ0();
 
     // Basic kinematic selection
     if (l1TkMuPt < l1TkMuMinPt_) {

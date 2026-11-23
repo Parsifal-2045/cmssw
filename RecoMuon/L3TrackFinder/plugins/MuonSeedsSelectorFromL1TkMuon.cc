@@ -346,40 +346,35 @@ void MuonSeedsSelectorFromL1TkMuon::produce(edm::Event& iEvent, const edm::Event
   for (size_t l1TkMuIndex = 0; l1TkMuIndex != l1TkMuCollectionH->size(); ++l1TkMuIndex) {
     l1t::TrackerMuonRef l1TkMuRef(l1TkMuCollectionH, l1TkMuIndex);
 
-    // Get L1TkMu parameters
-    float l1TkMuEta, l1TkMuPhi, l1TkMuPt;
-    auto trkPtr = l1TkMuRef->trkPtr();
+    // Kinematics stored in the L1 tracker muon (the values of its L1 track at the vertex). They are always
+    // available, also when the L1 track collection is not in the event.
+    const float l1TkMuEta = l1TkMuRef->phEta();
+    const float l1TkMuPhi = l1TkMuRef->phPhi();
+    const float l1TkMuPt = l1TkMuRef->phPt();
+
+    // Skip L1TkMu below pT threshold
+    if (l1TkMuPt < l1TkMuMinPt_) {
+      LogDebug(metname) << "Skipping L1TkMuon " << l1TkMuIndex << " with pT=" << l1TkMuPt << " below threshold of "
+                        << l1TkMuMinPt_;
+      continue;
+    }
+    LogDebug(metname) << "Processing L1TkMuon " << l1TkMuIndex << " with eta=" << l1TkMuEta << ", phi=" << l1TkMuPhi
+                      << ", pT=" << l1TkMuPt;
+
+    // Detector ids of the stubs of the L1 track, for the consistency check. Without the L1 track in the event the
+    // set stays empty: no seed hit is consistent, and the selection is the same as without the check.
     std::unordered_set<DetId> stubDetIds;
-
-    if (!trkPtr.isNull()) {
-      // Prefer tracker-based coordinates
-      l1TkMuEta = trkPtr->momentum().eta();
-      l1TkMuPhi = trkPtr->momentum().phi();
-      l1TkMuPt = trkPtr->momentum().perp();
-      // Skip L1TkMu below pT threshold
-      if (l1TkMuPt < l1TkMuMinPt_) {
-        LogDebug(metname) << "Skipping L1TkMuon " << l1TkMuIndex << " with pT=" << l1TkMuPt << " below threshold of "
-                          << l1TkMuMinPt_;
-        continue;
-      }
-
-      LogDebug(metname) << "Processing L1TkMuon " << l1TkMuIndex << " with eta=" << l1TkMuEta << ", phi=" << l1TkMuPhi
-                        << ", pT=" << l1TkMuPt << ". Found TTTrack with " << trkPtr->getStubRefs().size() << " stubs:";
-      if (doConsistencyCheckWithL1Stubs_) {
+    if (doConsistencyCheckWithL1Stubs_) {
+      const auto& trkPtr = l1TkMuRef->trkPtr();
+      if (trkPtr.isAvailable()) {
         for (const auto& stubRef : trkPtr->getStubRefs()) {
           auto stubDetId = stubRef->getDetId();
           stubDetIds.insert(stubDetId);
           LogDebug(metname) << "  Stub detId: " << stubDetId.rawId() << " (subdet " << stubDetId.subdetId() << ")";
         }
+      } else {
+        LogDebug(metname) << "L1 track of L1TkMuon " << l1TkMuIndex << " not available, no stub consistency check";
       }
-
-    } else {
-      // No L1 track pointer: use the pT, eta and phi stored in the L1 tracker muon
-      edm::LogWarning(metname) << "L1TkMuon with index " << l1TkMuIndex
-                               << " has no tracker pointer, using the L1TkMuon kinematics";
-      l1TkMuEta = l1TkMuRef->phEta();
-      l1TkMuPhi = l1TkMuRef->phPhi();
-      l1TkMuPt = l1TkMuRef->phPt();
     }
 
     // Vector to hold seed quality information for this L1TkMu
